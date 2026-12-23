@@ -23,6 +23,7 @@ var DEFAULT_STICKERS = [
 
 var chatHistory = [];
 var stickerLibrary = [];
+var isAiReplying = false;
 
 function loadJSON(key, fallback) {
   try {
@@ -47,7 +48,7 @@ function findSticker(id) {
   return null;
 }
 
-/* ---------- 长按删除菜单 ---------- */
+/* ---------- 长按删除 ---------- */
 var actionOverlayEl = null;
 var lastTouchTime = 0;
 
@@ -118,7 +119,6 @@ function openDeleteMenu(msgId) {
   delBtn.style.background = "#fff";
   delBtn.style.color = "#e53935";
   delBtn.style.fontSize = "16px";
-  delBtn.style.cursor = "pointer";
 
   delBtn.onclick = function () {
     deleteMessageById(msgId);
@@ -135,7 +135,6 @@ function openDeleteMenu(msgId) {
   cancelBtn.style.background = "#fff";
   cancelBtn.style.color = "#333";
   cancelBtn.style.fontSize = "16px";
-  cancelBtn.style.cursor = "pointer";
 
   cancelBtn.onclick = function () {
     closeActionMenu();
@@ -198,7 +197,7 @@ function bindLongPress(el, msgId) {
   });
 }
 
-/* ---------- 渲染消息 ---------- */
+/* ---------- 消息渲染 ---------- */
 function renderMessage(msg) {
   var div = document.createElement("div");
   div.className = "msg " + (msg.role === "me" ? "me" : "ai");
@@ -228,6 +227,7 @@ function renderMessage(msg) {
 
   bindLongPress(div, msg.id);
   messageList.appendChild(div);
+  return div;
 }
 
 function renderAllMessages() {
@@ -261,6 +261,7 @@ function addMessage(role, type, content) {
 function renderStickerLibrary() {
   if (!stickerGrid) return;
   stickerGrid.innerHTML = "";
+
   for (var i = 0; i < stickerLibrary.length; i++) {
     (function (s) {
       var btn = document.createElement("button");
@@ -276,13 +277,16 @@ function renderStickerLibrary() {
       }
 
       btn.onclick = function () {
-        addMessage(
-          "me",
-          s.type === "emoji" ? "emoji" : "sticker",
-          s.type === "emoji" ? s.value : s.id
-        );
+        var type = s.type === "emoji" ? "emoji" : "sticker";
+        var content = s.type === "emoji" ? s.value : s.id;
+        addMessage("me", type, content);
         if (stickerPanel) stickerPanel.classList.remove("open");
-        mockAiReply();
+
+        var aiText =
+          s.type === "emoji"
+            ? "[我发了一个表情：" + s.value + "]"
+            : "[我发了一个表情包]";
+        sendToAi(aiText);
       };
 
       stickerGrid.appendChild(btn);
@@ -304,7 +308,7 @@ function initLocalData() {
       id: "init_" + Date.now(),
       role: "ai",
       type: "text",
-      content: "你好，今天想聊点什么？",
+      content: "哥哥在",
       time: Date.now()
     });
     saveJSON(CHAT_KEY, chatHistory);
@@ -350,6 +354,62 @@ function loadFromSupabase() {
   }).catch(function () {});
 }
 
+/* ---------- 这里就是调用后端 chat 函数 ---------- */
+function sendToAi(userText) {
+  if (isAiReplying) return;
+
+  if (typeof sb === "undefined" || !sb || !sb.functions) {
+    addMessage("ai", "text", "（Supabase 未连接）");
+    return;
+  }
+
+  isAiReplying = true;
+  if (chatInput) chatInput.disabled = true;
+
+  var thinkingMsg = {
+    id: "thinking_" + Date.now(),
+    role: "ai",
+    type: "text",
+    content: "对方正在输入..."
+  };
+  var thinkingNode = renderMessage(thinkingMsg);
+  thinkingNode.setAttribute("data-thinking", "1");
+  messageList.scrollTop = messageList.scrollHeight;
+
+  // 就是这一句：调用 Supabase 的 chat 函数
+  sb.functions.invoke("chat", {
+    body: { message: userText }
+  }).then(function (res) {
+    var nodes = messageList.querySelectorAll('[data-thinking="1"]');
+    for (var i = 0; i < nodes.length; i++) {
+      if (nodes[i].parentNode) nodes[i].parentNode.removeChild(nodes[i]);
+    }
+
+    if (res && res.error) {
+      addMessage("ai", "text", "（AI接口报错：" + res.error.message + "）");
+    } else if (res && res.data && res.data.error) {
+      addMessage("ai", "text", "（AI接口报错：" + res.data.error + "）");
+    } else {
+      var reply = (res && res.data && res.data.reply) || "嗯，我在听。";
+      addMessage("ai", "text", reply);
+    }
+  }).catch(function (err) {
+    var nodes = messageList.querySelectorAll('[data-thinking="1"]');
+    for (var i = 0; i < nodes.length; i++) {
+      if (nodes[i].parentNode) nodes[i].parentNode.removeChild(nodes[i]);
+    }
+    addMessage(
+      "ai",
+      "text",
+      "（连接失败：" + (err && err.message ? err.message : "请检查chat函数") + "）"
+    );
+  }).then(function () {
+    isAiReplying = false;
+    if (chatInput) chatInput.disabled = false;
+  });
+}
+
+/* ---------- 表情上传 ---------- */
 function compressSticker(file, maxSize) {
   maxSize = maxSize || 128;
   return new Promise(function (resolve, reject) {
@@ -430,29 +490,6 @@ if (chatInput) {
   });
 }
 
-function mockAiReply() {
-  var textReplies = [
-    "小长官，今天又什么指示？",
-    "不需要我？",
-    "妹妹妹妹",
-    "哥哥在"
-  ];
-
-  var text = textReplies[Math.floor(Math.random() * textReplies.length)];
-  addMessage("ai", "text", text);
-
-  if (Math.random() < 0.6 && stickerLibrary.length) {
-    var s = stickerLibrary[Math.floor(Math.random() * stickerLibrary.length)];
-    setTimeout(function () {
-      if (s.type === "emoji") {
-        addMessage("ai", "emoji", s.value);
-      } else {
-        addMessage("ai", "sticker", s.id);
-      }
-    }, 300);
-  }
-}
-
 if (chatForm) {
   chatForm.addEventListener("submit", function (e) {
     e.preventDefault();
@@ -465,9 +502,7 @@ if (chatForm) {
     if (plusPanel) plusPanel.classList.remove("open");
     if (stickerPanel) stickerPanel.classList.remove("open");
 
-    setTimeout(function () {
-      mockAiReply();
-    }, 400);
+    sendToAi(text);
   });
 }
 
